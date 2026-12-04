@@ -29,7 +29,7 @@ Home Assistant 自定义集成，通过 Git 仓库一键下载并安装组件到
 
 ## 依赖
 
-本集成依赖 [GitPython](https://github.com/gitpython-developers/GitPython)，HACS / Home Assistant 会自动安装。
+获取分支、标签和下载仓库时，本集成使用 Home Assistant Core 运行环境中的 `git` 命令。Home Assistant 官方容器自带 Git。自行搭建运行环境时，请确保 `git` 在 Core 进程的 `PATH` 中。
 
 ## 使用方法
 

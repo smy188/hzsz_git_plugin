@@ -12,8 +12,8 @@ from __future__ import annotations
 import logging
 import shutil
 from pathlib import Path
+from subprocess import CalledProcessError, TimeoutExpired
 
-from git import GitCommandError, Repo
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.issue_registry import (
@@ -32,6 +32,7 @@ from .const import (
     CONF_USERNAME,
     DOMAIN,
 )
+from .git_client import authenticated_url, run_git
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,28 +42,6 @@ PLATFORMS: list[str] = []
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _build_authenticated_url(
-    repo_url: str,
-    username: str | None,
-    password: str | None,
-) -> str:
-    """Insert username + password into the URL for HTTP-based Git repos."""
-    if not username and not password:
-        return repo_url
-
-    if repo_url.startswith("http://") or repo_url.startswith("https://"):
-        protocol, rest = repo_url.split("://", 1)
-        # RFC-compliant: encode special characters in credentials
-        from urllib.parse import quote
-
-        user_part = quote(username or "", safe="")
-        pass_part = quote(password or "", safe="")
-        return f"{protocol}://{user_part}:{pass_part}@{rest}"
-
-    # For non-HTTP URLs (e.g., SSH), we can't embed creds — return as-is
-    return repo_url
-
 
 def _repo_dir_name(repo_url: str) -> str:
     """Build a safe directory name from the repository URL."""
@@ -92,7 +71,7 @@ def _clone_and_install(
 
     try:
         custom_components_dir.mkdir(parents=True, exist_ok=True)
-        clone_url = _build_authenticated_url(repo_url, username, password)
+        clone_url = authenticated_url(repo_url, username, password)
         repo_name = _repo_dir_name(repo_url)
 
         # Clone to a temporary directory first (NOT directly into custom_components)
@@ -104,15 +83,11 @@ def _clone_and_install(
 
         _LOGGER.info("Cloning repository to temp directory %s", temp_dir)
 
-        clone_kwargs: dict = {
-            "url": clone_url,
-            "to_path": temp_dir,
-            "depth": 1,
-        }
+        clone_args = ["clone", "--depth", "1"]
         if branch:
-            clone_kwargs["branch"] = branch
+            clone_args.extend(("--branch", branch))
 
-        Repo.clone_from(**clone_kwargs)
+        run_git(*clone_args, "--", clone_url, temp_dir, timeout=120)
         _LOGGER.info("Clone successful")
 
         # Copy all contents (except .git) from temp_dir into custom_components_dir
@@ -135,17 +110,22 @@ def _clone_and_install(
 
         return True, f"成功安装组件到 custom_components: {', '.join(installed)}", installed
 
-    except GitCommandError as exc:
-        error_msg = str(exc)
-        _LOGGER.error("Git clone failed: %s", error_msg.split("\n")[0].split(": ")[-1] if ": " in error_msg else error_msg[:200])
-        error_msg = str(exc)
-        if "Authentication" in error_msg or "auth" in error_msg.lower():
+    except FileNotFoundError as exc:
+        if exc.filename == "git":
+            return False, "Home Assistant 运行环境中找不到 Git 命令", []
+        _LOGGER.exception("File missing during component installation")
+        return False, "安装失败：缺少要复制的文件", []
+    except TimeoutExpired:
+        return False, "Git 克隆超时，请检查仓库网络连接", []
+    except CalledProcessError as exc:
+        error_msg = (exc.stderr or "").lower()
+        if "auth" in error_msg or "permission denied" in error_msg:
             return False, "认证失败，请检查用户名和密码", []
-        if "not found" in error_msg.lower() or "404" in error_msg:
-            return False, "仓库未找到，请检查 URL 是否正确", []
-        if "Remote branch" in error_msg or "not found in upstream" in error_msg:
+        if "remote branch" in error_msg or "not found in upstream" in error_msg:
             return False, f"分支 '{branch}' 不存在", []
-        return False, f"Git 克隆失败: {error_msg}", []
+        if "not found" in error_msg or "404" in error_msg:
+            return False, "仓库未找到，请检查 URL 是否正确", []
+        return False, f"Git 克隆失败（退出码 {exc.returncode}）", []
 
     except Exception as exc:
         _LOGGER.exception("Unexpected error")
@@ -208,7 +188,7 @@ async def _do_install(hass: HomeAssistant, data: dict) -> bool:
 
     _LOGGER.info(
         "Starting install from repo=%s branch=%s ref_type=%s delete_existing=%s",
-        repo_url,
+        safe_repo,
         branch or "(default)",
         ref_type or "(none)",
         delete_existing,

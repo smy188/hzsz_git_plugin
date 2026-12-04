@@ -7,12 +7,10 @@ Two-step interaction:
 
 from __future__ import annotations
 
-import logging
+from subprocess import CalledProcessError, TimeoutExpired
 from typing import Any
-from urllib.parse import quote
 
 import voluptuous as vol
-from git.cmd import Git
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
@@ -27,8 +25,7 @@ from .const import (
     CONF_USERNAME,
     DOMAIN,
 )
-
-_LOGGER = logging.getLogger(__name__)
+from .git_client import authenticated_url, run_git
 
 # Dropdown sentinels (<key>:<name>)
 _KEY_DEFAULT = "##default"
@@ -41,16 +38,6 @@ _PREFIX_TAG = "tag:"
 # ---------------------------------------------------------------------------
 
 
-def _build_auth_url(repo_url: str, username: str | None, password: str | None) -> str:
-    """Insert credentials into an HTTP(S) Git URL."""
-    if not username and not password:
-        return repo_url
-    if repo_url.startswith("http://") or repo_url.startswith("https://"):
-        protocol, rest = repo_url.split("://", 1)
-        return f"{protocol}://{quote(username or '', safe='')}:{quote(password or '', safe='')}@{rest}"
-    return repo_url
-
-
 def _fetch_remote_refs(
     repo_url: str, username: str | None, password: str | None
 ) -> tuple[bool, list[str], list[str], str]:
@@ -59,9 +46,8 @@ def _fetch_remote_refs(
     Returns (success, branches, tags, message).
     """
     try:
-        auth_url = _build_auth_url(repo_url, username, password)
-        git = Git()
-        output = git.ls_remote(auth_url)
+        auth_url = authenticated_url(repo_url, username, password)
+        output = run_git("ls-remote", "--", auth_url, timeout=30)
 
         branches: list[str] = []
         tags: list[str] = []
@@ -91,17 +77,21 @@ def _fetch_remote_refs(
         msg = f"找到 {len(branches)} 个分支, {len(tags)} 个标签"
         return True, branches, tags, msg
 
-    except Exception as exc:
-        error_msg = str(exc)
-        _LOGGER.error("Failed to fetch remote refs: %s", error_msg.split("\n")[0][:200])
-        msg = str(exc)
-        if "Authentication" in msg or "auth" in msg.lower():
+    except FileNotFoundError:
+        return False, [], [], "Home Assistant 运行环境中找不到 Git 命令"
+    except TimeoutExpired:
+        return False, [], [], "连接仓库超时，请检查网络连接"
+    except CalledProcessError as exc:
+        msg = (exc.stderr or "").lower()
+        if "auth" in msg or "permission denied" in msg:
             return False, [], [], "认证失败，请检查用户名和密码是否正确"
-        if "not found" in msg.lower() or "404" in msg:
+        if "not found" in msg or "404" in msg:
             return False, [], [], "仓库未找到，请检查仓库 URL 是否正确"
-        if "resolve host" in msg.lower() or "connection" in msg.lower():
-            return False, [], [], f"无法连接到仓库服务器: {msg}"
-        return False, [], [], f"连接失败: {msg}"
+        if "resolve host" in msg or "connection" in msg:
+            return False, [], [], "无法连接到仓库服务器"
+        return False, [], [], f"连接失败（Git 退出码 {exc.returncode}）"
+    except OSError:
+        return False, [], [], "Home Assistant 运行环境无法执行 Git 命令"
 
 
 # ---------------------------------------------------------------------------
